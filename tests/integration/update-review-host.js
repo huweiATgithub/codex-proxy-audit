@@ -45,6 +45,7 @@ const management = async (name, query = {}) => endpoints[name].response.parse(aw
 const before = (await call('/api/admin/plugins/instances')).find((instance) => instance.id === instanceId);
 assert.ok(before?.running && before.enabled, 'Existing instance is running');
 const beforeTotal = (await management('audits')).total;
+let expectedConfiguration = before.configuration;
 if (before.artifactSha256 !== artifactSha256) {
   const uploaded = await fetch(`${base}/api/admin/plugins/artifacts/upload?sha256=${artifactSha256}`, { method: 'POST', headers: { cookie, 'content-type': 'application/gzip' }, body: archive, signal: AbortSignal.timeout(120000) });
   const installed = await uploaded.json();
@@ -52,7 +53,8 @@ if (before.artifactSha256 !== artifactSha256) {
   assert.equal(installed.data.artifact.metadata.sha256, artifactSha256);
   const plan = await call(`/api/admin/plugins/instances/version-plan?${new URLSearchParams({ id: instanceId, artifactSha256 })}`);
   assert.equal(plan.instanceRevision, before.revision);
-  assert.deepEqual(plan.configuration, before.configuration, 'Version plan preserves configuration');
+  expectedConfiguration = { retentionDays: 30, ...before.configuration };
+  assert.deepEqual(plan.configuration, expectedConfiguration, 'Version plan fills missing retention and preserves explicit settings');
   assert.deepEqual(plan.secretFields, before.secretFields, 'Version plan preserves secret names');
   assert.deepEqual(plan.bindings, before.bindings, 'Version plan preserves request binding');
   await call('/api/admin/plugins/instances/switch-version', { id: instanceId, target: { artifactSha256, expectedRevision: plan.instanceRevision } });
@@ -69,7 +71,8 @@ assert.equal(after.runtime.status, 'running');
 assert.equal(after.runtime.actualArtifactSha256, artifactSha256);
 assert.equal(view.target.artifactSha256, artifactSha256);
 assert.equal(view.target.revision, after.revision);
-for (const field of ['id', 'name', 'enabled', 'configuration', 'secretFields', 'bindings']) assert.deepEqual(after[field], before[field], `Updated instance preserves ${field}`);
+assert.deepEqual(after.configuration, expectedConfiguration);
+for (const field of ['id', 'name', 'enabled', 'secretFields', 'bindings']) assert.deepEqual(after[field], before[field], `Updated instance preserves ${field}`);
 assert.equal((await management('audits')).total, beforeTotal, 'All existing audit rows survive update');
 await management('keys'); // Current names come from the host after the update.
 const time = await management('viewContext');

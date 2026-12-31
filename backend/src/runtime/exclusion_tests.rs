@@ -246,7 +246,9 @@ async fn live_user_agent_exclusions_only_change_persisted_audits_for_every_trans
             .await
             .unwrap();
         let writer = Writer::start(store.clone());
-        let handler = plugin(store.clone(), writer.clone()).await.unwrap();
+        let handler = plugin(store.clone(), writer.clone(), PluginConfig::default())
+            .await
+            .unwrap();
         let (mut host, connection) = tokio::io::duplex(64 * 1024);
         let (reader, sink) = tokio::io::split(connection);
         let session = tokio::spawn(async move {

@@ -1,6 +1,7 @@
 //! request 阶段的透传采集、有界写入及宿主管理与维护入口
 use std::{
     collections::BTreeMap,
+    num::NonZeroU16,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -16,6 +17,7 @@ use gateway_plugin_sdk::{
     call::management::{ManagementRegistration, ManagementResponse},
     client::{ComposedPlugin, Empty, HostClient, PluginBuilder, RequestCall, TypedReply, methods},
 };
+use serde::Deserialize;
 use tokio::sync::{Mutex, Notify, oneshot};
 
 mod retention;
@@ -157,13 +159,31 @@ impl Writer {
     }
 }
 
-pub async fn plugin(store: Store, writer: Writer) -> anyhow::Result<ComposedPlugin> {
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct PluginConfig {
+    retention_days: NonZeroU16,
+}
+
+impl Default for PluginConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: NonZeroU16::new(30).unwrap(),
+        }
+    }
+}
+
+pub async fn plugin(
+    store: Store,
+    writer: Writer,
+    config: PluginConfig,
+) -> anyhow::Result<ComposedPlugin> {
     let registration: ManagementRegistration =
         serde_json::from_slice(include_bytes!("../../dist/plugin/management.json"))?;
     let secret = store.secret("query_cursor").await?;
     let exclusions = Exclusions::load(store.clone()).await;
     let collection_exclusions = exclusions.clone();
-    let retention = Retention::new(store.clone());
+    let retention = Retention::new(store.clone(), config.retention_days);
     let builder = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
         .middleware(move |call: RequestCall| {
             let writer = writer.clone();

@@ -421,11 +421,10 @@ fn retention_draft(observed_at: DateTime<Utc>) -> AuditDraft {
 }
 
 #[tokio::test]
-async fn retention_preserves_the_72_hour_boundary_and_cascades_only_expired_bodies() -> Result<()> {
+async fn retention_preserves_the_exact_cutoff_and_cascades_only_expired_bodies() -> Result<()> {
     let database = Database::create().await?;
-    // This interval crosses New York's DST change; retention is elapsed UTC time.
     let now = DateTime::parse_from_rfc3339("2026-11-03T06:30:00.123Z")?.with_timezone(&Utc);
-    let cutoff = now - chrono::TimeDelta::hours(72);
+    let cutoff = now - chrono::TimeDelta::days(30);
     let time_zone = "America/New_York".parse()?;
     database.store.save_time_zone(time_zone).await?;
     let secret = database.store.secret("query_cursor").await?;
@@ -444,7 +443,7 @@ async fn retention_preserves_the_72_hour_boundary_and_cascades_only_expired_bodi
     let expired_id: String = sqlx::query_scalar("SELECT id FROM audits WHERE request_id='expired'")
         .fetch_one(&database.pool)
         .await?;
-    assert_eq!(database.store.delete_expired_batch(now).await?, 1);
+    assert_eq!(database.store.delete_before_batch(cutoff).await?, 1);
     let retained: Vec<String> =
         sqlx::query_scalar("SELECT request_id FROM audits ORDER BY request_id")
             .fetch_all(&database.pool)
@@ -464,15 +463,14 @@ async fn retention_preserves_the_72_hour_boundary_and_cascades_only_expired_bodi
         .handle("api/audit", &format!("id={expired_id}"))
         .await;
     assert_eq!(response.status, 404);
-    assert_eq!(database.store.delete_expired_batch(now).await?, 0);
+    assert_eq!(database.store.delete_before_batch(cutoff).await?, 0);
     database.clean().await
 }
 
 #[tokio::test]
 async fn retention_uses_the_full_cutoff_precision_against_millisecond_records() -> Result<()> {
     let database = Database::create().await?;
-    let now = DateTime::parse_from_rfc3339("2026-11-03T06:30:00.123456Z")?.with_timezone(&Utc);
-    let cutoff = now - chrono::TimeDelta::hours(72);
+    let cutoff = DateTime::parse_from_rfc3339("2026-11-03T06:30:00.123456Z")?.with_timezone(&Utc);
     database
         .store
         .persist_batch(&[
@@ -489,7 +487,7 @@ async fn retention_uses_the_full_cutoff_precision_against_millisecond_records() 
         [cutoff.timestamp_millis(), cutoff.timestamp_millis() + 1]
     );
     // The first stored time is .123000, strictly earlier than the .123456 cutoff.
-    assert_eq!(database.store.delete_expired_batch(now).await?, 1);
+    assert_eq!(database.store.delete_before_batch(cutoff).await?, 1);
     assert_eq!(database.count().await?, 1);
     database.clean().await
 }
@@ -497,17 +495,17 @@ async fn retention_uses_the_full_cutoff_precision_against_millisecond_records() 
 #[tokio::test]
 async fn retention_batches_count_audits_and_allow_concurrent_cleanup_and_writes() -> Result<()> {
     let database = Database::create().await?;
-    let now = Utc::now();
-    let expired = retention_draft(now - chrono::TimeDelta::days(4));
+    let cutoff = Utc::now() - chrono::TimeDelta::days(30);
+    let expired = retention_draft(cutoff - chrono::TimeDelta::days(1));
     let inputs = vec![expired; (RETENTION_BATCH_SIZE * 2 + 5) as usize];
     for batch in inputs.chunks(32) {
         database.store.persist_batch(batch).await?;
     }
-    let recent = [retention_draft(now)];
+    let recent = [retention_draft(Utc::now())];
     let (first, second, write) = tokio::time::timeout(Duration::from_secs(4), async {
         tokio::join!(
-            database.store.delete_expired_batch(now),
-            database.store.delete_expired_batch(now),
+            database.store.delete_before_batch(cutoff),
+            database.store.delete_before_batch(cutoff),
             database.store.persist_batch(&recent),
         )
     })
@@ -523,8 +521,8 @@ async fn retention_batches_count_audits_and_allow_concurrent_cleanup_and_writes(
             .await?,
         12
     );
-    assert_eq!(database.store.delete_expired_batch(now).await?, 5);
-    assert_eq!(database.store.delete_expired_batch(now).await?, 0);
+    assert_eq!(database.store.delete_before_batch(cutoff).await?, 5);
+    assert_eq!(database.store.delete_before_batch(cutoff).await?, 0);
     assert_eq!(database.count().await?, 1);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM contents")
@@ -538,8 +536,8 @@ async fn retention_batches_count_audits_and_allow_concurrent_cleanup_and_writes(
 #[tokio::test]
 async fn retention_cascade_failure_rolls_back_the_batch_and_can_retry() -> Result<()> {
     let database = Database::create().await?;
-    let now = Utc::now();
-    let expired = retention_draft(now - chrono::TimeDelta::days(4));
+    let cutoff = Utc::now() - chrono::TimeDelta::days(30);
+    let expired = retention_draft(cutoff - chrono::TimeDelta::days(1));
     database
         .store
         .persist_batch(&[expired.clone(), expired])
@@ -550,7 +548,7 @@ async fn retention_cascade_failure_rolls_back_the_batch_and_can_retry() -> Resul
     )
     .execute(&database.pool)
     .await?;
-    assert!(database.store.delete_expired_batch(now).await.is_err());
+    assert!(database.store.delete_before_batch(cutoff).await.is_err());
     assert_eq!(database.count().await?, 2);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM contents")
@@ -561,7 +559,7 @@ async fn retention_cascade_failure_rolls_back_the_batch_and_can_retry() -> Resul
     sqlx::query("DROP TRIGGER reject_cascade")
         .execute(&database.pool)
         .await?;
-    assert_eq!(database.store.delete_expired_batch(now).await?, 2);
+    assert_eq!(database.store.delete_before_batch(cutoff).await?, 2);
     assert_eq!(database.count().await?, 0);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM contents")
@@ -575,10 +573,10 @@ async fn retention_cascade_failure_rolls_back_the_batch_and_can_retry() -> Resul
 #[tokio::test]
 async fn interrupted_cleanup_rolls_back_and_connections_recover() -> Result<()> {
     let database = Database::create().await?;
-    let now = Utc::now();
+    let cutoff = Utc::now() - chrono::TimeDelta::days(30);
     database
         .store
-        .persist_batch(&[retention_draft(now - chrono::TimeDelta::days(4))])
+        .persist_batch(&[retention_draft(cutoff - chrono::TimeDelta::days(1))])
         .await?;
     // The deliberately enormous query must be interrupted by the cleanup deadline.
     sqlx::raw_sql(
@@ -591,7 +589,7 @@ async fn interrupted_cleanup_rolls_back_and_connections_recover() -> Result<()> 
     let started = Instant::now();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        database.store.delete_expired_batch(now),
+        database.store.delete_before_batch(cutoff),
     )
     .await
     .context("cleanup execution must remain bounded")?;
@@ -611,10 +609,10 @@ async fn interrupted_cleanup_rolls_back_and_connections_recover() -> Result<()> 
     sqlx::query("DROP TRIGGER slow_delete")
         .execute(&database.pool)
         .await?;
-    assert_eq!(database.store.delete_expired_batch(now).await?, 1);
+    assert_eq!(database.store.delete_before_batch(cutoff).await?, 1);
     database
         .store
-        .persist_batch(&[retention_draft(now)])
+        .persist_batch(&[retention_draft(Utc::now())])
         .await?;
     assert_eq!(database.count().await?, 1);
     database.clean().await

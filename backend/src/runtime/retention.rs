@@ -1,8 +1,8 @@
 //! 通过宿主维护回调分批清理到期审计，按剩余预算续接每日清理
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU16, sync::Arc, time::Duration};
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::host::{LogLevel, LogRequest},
@@ -24,6 +24,7 @@ const BATCH_BUDGET: Duration = BATCH_WAIT
 #[derive(Clone)]
 pub(super) struct Retention {
     store: Store,
+    age: TimeDelta,
     next_sweep: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -34,9 +35,10 @@ enum CleanupError {
 }
 
 impl Retention {
-    pub(super) fn new(store: Store) -> Self {
+    pub(super) fn new(store: Store, days: NonZeroU16) -> Self {
         Self {
             store,
+            age: TimeDelta::days(i64::from(days.get())),
             next_sweep: Arc::new(Mutex::new(None)),
         }
     }
@@ -77,14 +79,17 @@ impl Retention {
             if remaining_budget().is_none_or(|remaining| remaining < BATCH_BUDGET) {
                 return Ok(());
             }
-            let deleted =
-                match tokio::time::timeout(BATCH_WAIT, self.store.delete_expired_batch(Utc::now()))
-                    .await
-                {
-                    Ok(Ok(deleted)) => deleted,
-                    Ok(Err(_)) => return Err(CleanupError::Storage),
-                    Err(_) => return Err(CleanupError::Timeout),
-                };
+            let cutoff = Utc::now() - self.age;
+            let deleted = match tokio::time::timeout(
+                BATCH_WAIT,
+                self.store.delete_before_batch(cutoff),
+            )
+            .await
+            {
+                Ok(Ok(deleted)) => deleted,
+                Ok(Err(_)) => return Err(CleanupError::Storage),
+                Err(_) => return Err(CleanupError::Timeout),
+            };
             if deleted < RETENTION_BATCH_SIZE as u64 {
                 *next_sweep = Some(Instant::now() + INTERVAL);
                 return Ok(());

@@ -25,7 +25,6 @@ use crate::collection::{AuditDraft, ContentBlock};
 use connection::{CLEANUP_WAIT, ConnectionLease, STATEMENT_WAIT, StatementBudget};
 
 pub const RETENTION_BATCH_SIZE: i64 = 1_000;
-const RETENTION_AGE: chrono::TimeDelta = chrono::TimeDelta::hours(72);
 const DATA_DIRECTORY: &str = "huwei.prompt-audit";
 const DATABASE_FILE: &str = "audit.sqlite3";
 
@@ -377,14 +376,14 @@ impl Store {
         Ok(())
     }
 
-    pub async fn delete_expired_batch(&self, now: DateTime<Utc>) -> StoreResult<u64> {
+    pub async fn delete_before_batch(&self, cutoff: DateTime<Utc>) -> StoreResult<u64> {
         let mut lease = ConnectionLease::acquire(&self.pool, CLEANUP_WAIT).await?;
         let budget = &lease.budget;
         budget.start();
         let mut tx = lease.connection.begin_with("BEGIN IMMEDIATE").await?;
         budget.start();
         let result = sqlx::query("DELETE FROM audits WHERE id IN (SELECT id FROM audits WHERE first_observed_at < ?1 ORDER BY first_observed_at, id LIMIT ?2)")
-            .bind(boundary_millis(now - RETENTION_AGE)).bind(RETENTION_BATCH_SIZE)
+            .bind(boundary_millis(cutoff)).bind(RETENTION_BATCH_SIZE)
             .execute(&mut *tx).await?;
         budget.start();
         tx.commit().await?;

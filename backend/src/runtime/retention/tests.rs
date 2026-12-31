@@ -3,11 +3,12 @@
 use std::cell::Cell;
 
 use anyhow::Result;
-use chrono::TimeDelta;
+use serde_json::{Value, json};
 use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 
 use super::*;
 use crate::collection::{AuditDraft, ContentBlock};
+use crate::runtime::PluginConfig;
 
 struct Database {
     store: Store,
@@ -31,6 +32,11 @@ impl Database {
         })
     }
 
+    fn retention(&self, configuration: Value) -> Retention {
+        let config: PluginConfig = serde_json::from_value(configuration).unwrap();
+        Retention::new(self.store.clone(), config.retention_days)
+    }
+
     async fn count(&self) -> Result<i64> {
         Ok(sqlx::query_scalar("SELECT count(*) FROM audits")
             .fetch_one(&self.pool)
@@ -47,7 +53,7 @@ fn expired_draft() -> AuditDraft {
     AuditDraft {
         key_id: "key-a".into(),
         request_id: "request-a".into(),
-        observed_at: Utc::now() - TimeDelta::days(4),
+        observed_at: Utc::now() - TimeDelta::days(31),
         thread_id: None,
         session_id: None,
         turn_id: None,
@@ -64,10 +70,58 @@ fn budget() -> Option<Duration> {
     Some(Duration::from_secs(120))
 }
 
+#[test]
+fn retention_days_match_the_host_schema_and_reject_invalid_settings() {
+    let manifest: Value = serde_json::from_str(include_str!("../../../../plugin.json")).unwrap();
+    let field = &manifest["configurationSchema"]["properties"]["retentionDays"];
+    let default = PluginConfig::default().retention_days.get();
+    assert_eq!(default, 30);
+    assert_eq!(field["default"], default);
+    assert_eq!(field["minimum"], 1);
+    assert_eq!(field["maximum"], u16::MAX);
+    for days in [1, u16::MAX] {
+        let config: PluginConfig = serde_json::from_value(json!({"retentionDays": days})).unwrap();
+        assert_eq!(config.retention_days.get(), days);
+    }
+    for invalid in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!(65536),
+        json!("30"),
+        Value::Null,
+    ] {
+        assert!(serde_json::from_value::<PluginConfig>(json!({"retentionDays": invalid})).is_err());
+    }
+}
+
+#[tokio::test]
+async fn empty_config_uses_thirty_days_and_changes_apply_to_existing_audits() -> Result<()> {
+    let database = Database::new(1).await?;
+    let mut recent = expired_draft();
+    recent.observed_at = Utc::now() - TimeDelta::days(29);
+    database.store.persist_batch(&[recent]).await?;
+
+    for (configuration, remaining) in [
+        (json!({"retentionDays": 45}), 2),
+        (json!({}), 1),
+        (json!({"retentionDays": 7}), 0),
+    ] {
+        database
+            .retention(configuration)
+            .sweep(budget)
+            .await
+            .unwrap();
+        assert_eq!(database.count().await?, remaining);
+    }
+    database.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn first_callback_catches_up_and_completed_sweeps_wait_one_day() -> Result<()> {
     let database = Database::new(RETENTION_BATCH_SIZE as usize * 2 + 1).await?;
-    let retention = Retention::new(database.store.clone());
+    let retention = database.retention(json!({}));
     retention.sweep(budget).await.unwrap();
     assert_eq!(database.count().await?, 0);
 
@@ -88,7 +142,7 @@ async fn first_callback_catches_up_and_completed_sweeps_wait_one_day() -> Result
 async fn limited_budget_defers_work_and_continues_committed_batches_on_next_callback() -> Result<()>
 {
     let database = Database::new(RETENTION_BATCH_SIZE as usize + 1).await?;
-    let retention = Retention::new(database.store.clone());
+    let retention = database.retention(json!({}));
     retention
         .sweep(|| Some(BATCH_BUDGET - Duration::from_millis(1)))
         .await
@@ -112,7 +166,7 @@ async fn limited_budget_defers_work_and_continues_committed_batches_on_next_call
 #[tokio::test]
 async fn failed_batch_keeps_the_sweep_due_for_host_retry() -> Result<()> {
     let database = Database::new(1).await?;
-    let retention = Retention::new(database.store.clone());
+    let retention = database.retention(json!({}));
     let lock = database.pool.begin_with("BEGIN IMMEDIATE").await?;
     assert_eq!(retention.sweep(budget).await, Err(CleanupError::Storage));
     lock.rollback().await?;
@@ -126,7 +180,7 @@ async fn failed_batch_keeps_the_sweep_due_for_host_retry() -> Result<()> {
 #[tokio::test]
 async fn cancelled_batch_keeps_the_sweep_due_and_releases_scheduling_state() -> Result<()> {
     let database = Database::new(1).await?;
-    let retention = Retention::new(database.store.clone());
+    let retention = database.retention(json!({}));
     let lock = database.pool.begin_with("BEGIN IMMEDIATE").await?;
     assert!(
         tokio::time::timeout(Duration::from_millis(20), retention.sweep(budget))
