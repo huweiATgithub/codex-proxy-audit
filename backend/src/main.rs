@@ -1,9 +1,10 @@
 //! 独立插件进程入口；初始化插件私有存储并管理任务生命周期
 use codex_proxy_audit::{
-    runtime::{Writer, plugin},
+    runtime::{PluginConfig, Writer, plugin},
     store::Store,
 };
 use gateway_plugin_sdk::client::{PluginSession, SessionConfig};
+use serde::Deserialize;
 use std::time::Duration;
 
 #[tokio::main]
@@ -21,10 +22,11 @@ async fn run() -> anyhow::Result<()> {
         SessionConfig::default(),
     )
     .await?;
+    let config = PluginConfig::deserialize(&session.handshake().configuration)?;
     let (store, writer, handler) = tokio::time::timeout(Duration::from_secs(4), async {
         let store = Store::initialize().await?;
         let writer = Writer::start(store.clone());
-        let handler = plugin(store.clone(), writer.clone()).await?;
+        let handler = plugin(store.clone(), writer.clone(), config).await?;
         Ok::<_, anyhow::Error>((store, writer, handler))
     })
     .await??;

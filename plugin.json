@@ -4,7 +4,7 @@
   "name": "prompt-audit",
   "displayName": "Prompt 审计",
   "description": "按 Client Key 检索用户输入及固定的前序对话",
-  "version": "0.1.20",
+  "version": "0.1.21",
   "license": "MIT",
   "runtime": "trustedProcess",
   "main": "codex-proxy-audit",
@@ -17,7 +17,16 @@
   "configurationSchema": {
     "type": "object",
     "additionalProperties": false,
-    "properties": {}
+    "properties": {
+      "retentionDays": {
+        "type": "integer",
+        "title": "审计保留天数",
+        "description": "默认保留 30 天，每天清理一次。缩短保留期后，下一轮清理会删除超期的输入和前序对话。",
+        "minimum": 1,
+        "maximum": 65535,
+        "default": 30
+      }
+    }
   },
   "secretFields": [],
   "resources": {}
